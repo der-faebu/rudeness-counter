@@ -56,6 +56,8 @@ h1 {
 .sub { margin: 6px 0 0; color: var(--muted); max-width: 52ch; }
 .status { font-family: var(--mono); font-size: 12px; color: var(--muted); letter-spacing: .04em; }
 .status.warn { color: var(--red); }
+.header-side { display: grid; justify-items: end; gap: 6px; }
+.chip.notify { max-width: none; }
 
 /* Verdict strip */
 .verdict {

@@ -84,7 +84,11 @@
   const signed = (n) => (n > 0 ? "+" + n : n < 0 ? "−" + -n : "0");
 
   /* ---------- Server ---------- */
+  // Bumped whenever this tab starts a write, so a poll that raced it is thrown
+  // away instead of announcing our own entry back to us as someone else's.
+  let writes = 0;
   async function api(method, path, body) {
+    if (method !== "GET") writes++;
     const res = await fetch(path, {
       method,
       headers: body ? { "Content-Type": "application/json" } : {},
@@ -95,7 +99,8 @@
     return res.json();
   }
 
-  function apply(data) {
+  // quiet: the data came back from this tab's own write, so nothing to announce.
+  function apply(data, quiet = false) {
     const names = (data && data.names) || {};
     state.names = {
       a: (typeof names.a === "string" && names.a) || DEFAULT_NAMES.a,
@@ -114,6 +119,10 @@
       };
     });
     settle();
+    // The first load only records what's already there.
+    const fresh = seen ? state.incidents.filter((i) => !seen.has(i.id)) : [];
+    seen = new Set(state.incidents.map((i) => i.id));
+    if (!quiet) announce(fresh);
     state.loaded = true;
     state.online = true;
     setStatus("Saved to rudeness.json");
@@ -122,7 +131,9 @@
   let lastJson = "";
   async function refresh() {
     try {
+      const before = writes;
       const data = await api("GET", "/api/data");
+      if (writes !== before) return;   // a write of ours overtook this poll; its response is newer
       const json = JSON.stringify(data);
       if (json !== lastJson) {
         lastJson = json; apply(data);
@@ -294,8 +305,64 @@
     }
   }
 
+  /* ---------- Notifications ---------- */
+  // Browser notifications for entries someone else logs. They only fire while
+  // this page is open (it can be in a background tab), and browsers only allow
+  // them on https:// or http://localhost.
+  const NOTIFY_KEY = "rude-o-meter:notify";
+  const supported = "Notification" in window;
+  let seen = null;   // incident ids this tab already knows about; null until the first load
+
+  const pref = (v) => { try { return v === undefined ? localStorage.getItem(NOTIFY_KEY) : localStorage.setItem(NOTIFY_KEY, v); } catch (_) { return null; } };
+  const notifyOn = () => supported && window.isSecureContext && Notification.permission === "granted" && pref() === "on";
+  const describe = (i) => `${nameOf(i.who)} was ${i.kind}`;
+
+  function announce(fresh) {
+    if (!fresh.length) return;
+    const watching = !document.hidden && document.hasFocus();
+    if (watching || !notifyOn()) {
+      if (watching) toast(fresh.length === 1 ? "New: " + describe(fresh[0]) : `${fresh.length} new entries`);
+      return;
+    }
+    const show = (title, opts) => {
+      try {
+        const n = new Notification(title, opts);
+        n.onclick = () => { window.focus(); n.close(); };
+      } catch (_) { /* e.g. Android Chrome only allows notifications from a service worker */ }
+    };
+    if (fresh.length > 3) {
+      show(`${fresh.length} new entries on the Rude-O-Meter`, { body: fresh.map(describe).join("\n"), tag: "rude-o-meter-batch" });
+      return;
+    }
+    for (const i of fresh) {
+      const when = i.date === today() ? "" : ` (${longDate(i.date)})`;
+      show(describe(i) + when, { body: i.quote ? `“${i.quote}”` : "No details given", tag: "rude-o-meter-" + i.id });
+    }
+  }
+
+  function renderNotify() {
+    const b = $("notify");
+    b.hidden = !supported;
+    if (!supported) return;
+    const on = notifyOn();
+    b.textContent = on ? "🔔 Notifications on" : "🔕 Notifications off";
+    b.setAttribute("aria-pressed", String(on));
+  }
+
+  async function toggleNotify() {
+    if (notifyOn()) { pref("off"); toast("Notifications off"); }
+    else if (!window.isSecureContext) toast("Browsers only allow notifications over https:// or on localhost.");
+    else if (Notification.permission === "denied") toast("Notifications are blocked. Allow them for this site in your browser settings.");
+    else {
+      const perm = Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
+      if (perm === "granted") { pref("on"); toast("You'll get a notification when someone else logs an entry."); }
+      else toast("Notifications weren't allowed.");
+    }
+    renderNotify();
+  }
+
   /* ---------- Actions ---------- */
-  function saved(data) { lastJson = JSON.stringify(data); apply(data); }
+  function saved(data) { lastJson = JSON.stringify(data); apply(data, true); }
   const failed = () => toast("That didn't save. Is server.py still running?");
 
   async function addIncident(who, kind, quote, date, form) {
@@ -326,7 +393,10 @@
 
   /* ---------- Boot ---------- */
   render();
+  renderNotify();
+  $("notify").addEventListener("click", toggleNotify);
   refresh();
-  setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
+  // Keep polling in a background tab when notifications are on; that's when they matter.
+  setInterval(() => { if (!document.hidden || notifyOn()) refresh(); }, POLL_MS);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 })();
